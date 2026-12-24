@@ -178,6 +178,7 @@ func (d *driveri) Renderer() *render.Renderer {
 	r.FunctionOverrides[ast.FuncNameSum] = render.FuncOverrideCastResult("DECIMAL(65, 30)")
 	r.FunctionOverrides[ast.FuncNameCatalog] = doRenderFuncCatalog
 	r.FunctionOverrides[ast.FuncNameRowNum] = renderFuncRowNum
+	r.FunctionOverrides["json_value"] = renderFuncJSONValue
 	r.RowNumGroupKeyIsAlias = d.rowNumGroupKeyIsAlias
 	r.FunctionOverrides[ast.FuncNameContains] = renderFuncContainsBinary
 	r.FunctionOverrides[ast.FuncNameStartsWith] = renderFuncStartsWithBinary

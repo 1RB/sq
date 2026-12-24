@@ -8,6 +8,7 @@ import (
 	"github.com/neilotoole/sq/libsq/ast"
 	"github.com/neilotoole/sq/libsq/ast/render"
 	"github.com/neilotoole/sq/libsq/core/lg"
+	"github.com/neilotoole/sq/libsq/core/stringz"
 )
 
 // TestRenderFuncAvg_versionCast builds a minimal avg(actor_id) *ast.FuncNode
@@ -52,6 +53,64 @@ func TestRenderFuncAvg_versionCast(t *testing.T) {
 			require.Contains(t, got, tc.wantFrag, "semver %s → %q", tc.semver, got)
 			if tc.wantFrag == "+ 0e0" {
 				require.NotContains(t, got, "DOUBLE")
+			}
+		})
+	}
+}
+
+// TestRenderFuncJSONValue verifies that a path containing a backslash, which
+// quoteString renders as an expression, isn't rendered as the path argument of
+// JSON_VALUE on MySQL (gh1915). Any other call is rendered as it is.
+func TestRenderFuncJSONValue(t *testing.T) {
+	d := &driveri{}
+	const (
+		mysqlVer = "v9.7.4"
+		doc      = "json_value('{}', '$' RETURNING JSON)"
+		join     = "CONCAT_WS(SUBSTRING(QUOTE(''''), 2, 1), "
+	)
+
+	testCases := []struct {
+		name, semver, path, want string
+	}{
+		{"no_backslash", mysqlVer, `$."Books"`, `json_value('{}', '$."Books"')`},
+		{"no_backslash_wildcard", mysqlVer, `$[*]`, `json_value('{}', '$[*]')`},
+		{
+			"key", mysqlVer, `$."\u0042ooks"`,
+			`json_value(json_extract(` + doc + `, ` + join + `'$."', 'u0042ooks"')), '$')`,
+		},
+		{
+			"wildcard", mysqlVer, `$."\u0042"[*]`,
+			`json_value(json_extract(` + doc + `, ` + join + `'$."', 'u0042"[*]')), '$[*]')`,
+		},
+		{
+			"range", mysqlVer, `$."\u0042"[0 to last]`,
+			`json_value(json_extract(` + doc + `, ` + join + `'$."', 'u0042"[0 to last]')), '$[*]')`,
+		},
+		{
+			"wildcard_in_key", mysqlVer, `$."\"*[0 to 1]"`,
+			`json_value(json_extract(` + doc + `, ` + join + `'$."', '"*[0 to 1]"')), '$')`,
+		},
+		{"mariadb", "v12.3.4", `$."\u0042"`, `json_value('{}', ` + join + `'$."', 'u0042"'))`},
+		{"unknown_version", "", `$."\u0042"`, `json_value('{}', ` + join + `'$."', 'u0042"'))`},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pathArg := range []string{stringz.EncodeStringLiteral(tc.path), "$path"} {
+				a, err := ast.Parse(lg.Discard(), `.actor | _json_value("{}", `+pathArg+`)`)
+				require.NoError(t, err)
+				fn := ast.FindFirstNode[*ast.FuncNode](a)
+				require.NotNil(t, fn)
+
+				rc := &render.Context{
+					Renderer: d.Renderer(),
+					Dialect:  d.Dialect(),
+					DBSemver: tc.semver,
+					Args:     map[string]string{"path": tc.path},
+				}
+				got, err := rc.Renderer.Function(rc, fn)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
 			}
 		})
 	}

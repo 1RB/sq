@@ -101,6 +101,21 @@ func RenderFuncArg(rc *Context, node ast.Node) (string, error) {
 	}
 }
 
+// StringArg returns the value of a function-argument node that is a string
+// literal or an --arg variable. For any other node, ok is false. It's for a
+// driver's FunctionOverrides impl whose SQL depends on the string's value.
+func StringArg(rc *Context, node ast.Node) (val string, ok bool, err error) {
+	switch node := unwrapExpr(node).(type) {
+	case *ast.LiteralNode:
+		return unquoteLiteral(node.Text())
+	case *ast.ArgNode:
+		val, ok = rc.Args[node.Key()]
+		return val, ok, nil
+	default:
+		return "", false, nil
+	}
+}
+
 // doFuncRowNum renders the rownum() function.
 func doFuncRowNum(rc *Context, _ *ast.FuncNode) (string, error) {
 	over, err := RowNumOver(rc, "ORDER BY 1")

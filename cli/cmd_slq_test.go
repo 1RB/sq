@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -716,6 +717,86 @@ func TestCmdSLQ_StringComparison(t *testing.T) {
 							check(t)
 						})
 					}
+				})
+			}
+		})
+	}
+}
+
+// TestCmdSLQ_MySQLJSONValuePath verifies that _json_value() accepts a path that
+// contains a backslash, and returns what JSON_VALUE returns for the same path
+// written as a SQL string literal, in both backslash modes (gh1915).
+func TestCmdSLQ_MySQLJSONValuePath(t *testing.T) {
+	th, src, _, _, db := testh.NewWith(t, sakila.My)
+	if !th.DBSemverAtLeast(sakila.My, "v8.0.21") {
+		t.Skip("JSON_VALUE requires MySQL 8.0.21 or later")
+	}
+	ctx := th.Context
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+
+	const doc = `{"Books": 1, "a\"b": "quote", "a\\b": "backslash", "*": "star", "null": null, ` +
+		`"obj": {"k": "v"}, "one": ["a"], "two": ["a", "b"], "nested": [["a"]], "none": []}`
+
+	testCases := []struct {
+		name, path string
+		want       sql.NullString
+	}{
+		{"ordinary_key", `$."Books"`, sql.NullString{String: "1", Valid: true}},
+		{"unicode_escape", `$."\u0042ooks"`, sql.NullString{String: "1", Valid: true}},
+		{"escaped_quote", `$."a\"b"`, sql.NullString{String: "quote", Valid: true}},
+		{"escaped_backslash", `$."a\\b"`, sql.NullString{String: "backslash", Valid: true}},
+		{"star_key", `$."\u002a"`, sql.NullString{String: "star", Valid: true}},
+		{"missing", `$."\u0042"`, sql.NullString{}},
+		{"json_null", `$."\u006eull"`, sql.NullString{}},
+		{"object", `$."\u006fbj"`, sql.NullString{String: `{"k": "v"}`, Valid: true}},
+		{"array", `$."\u006fne"`, sql.NullString{String: `["a"]`, Valid: true}},
+		{"wildcard_one_match", `$."\u006fne"[*]`, sql.NullString{String: "a", Valid: true}},
+		{"wildcard_one_array_match", `$."\u006eested"[*]`, sql.NullString{String: `["a"]`, Valid: true}},
+		{"wildcard_two_matches", `$."\u0074wo"[*]`, sql.NullString{}},
+		{"wildcard_no_match", `$."\u006eone"[*]`, sql.NullString{}},
+		{"wildcard_member", `$."\u006fbj".*`, sql.NullString{String: "v", Valid: true}},
+		{"wildcard_descendant", `$**."\u006b"`, sql.NullString{String: "v", Valid: true}},
+		{"range_one_match", `$."\u0074wo"[1 to 5]`, sql.NullString{String: "b", Valid: true}},
+		{"range_two_matches", `$."\u0074wo"[0 to 1]`, sql.NullString{}},
+		{"invalid_doc", `$."\u0042ooks"`, sql.NullString{}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := doc
+			if tc.name == "invalid_doc" {
+				// JSON_VALUE returns NULL for this, but JSON_EXTRACT fails.
+				doc = "not json"
+			}
+			query := src.Handle + `.actor | .[0] | _json_value($doc, ` +
+				stringz.EncodeStringLiteral(tc.path) + `):literal, _json_value($doc, $path):arg`
+			args := []string{"--no-header", "--arg", "doc", doc, "--arg", "path", tc.path, query}
+			tr := testrun.New(ctx, t, nil).Add(*src).Hush()
+			require.NoError(t, tr.Exec(append([]string{"--csv"}, args...)...))
+			require.Equal(t, [][]string{{tc.want.String, tc.want.String}}, tr.BindCSV())
+
+			require.NoError(t, tr.Reset().Exec(append([]string{"--render-sql", "--json"}, args...)...))
+			var rendered output.SQLPayload
+			tr.Bind(&rendered)
+
+			for _, mode := range []struct{ name, value, sqlPath string }{
+				{"backslash_escapes", "", strings.ReplaceAll(tc.path, `\`, `\\`)},
+				{"no_backslash_escapes", "NO_BACKSLASH_ESCAPES", tc.path},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					_, err := conn.ExecContext(ctx, "SET SESSION sql_mode = ?", mode.value)
+					require.NoError(t, err)
+
+					var native, literal, arg sql.NullString
+					require.NoError(t, conn.QueryRowContext(ctx,
+						"SELECT JSON_VALUE(CAST(? AS CHAR), '"+mode.sqlPath+"')", doc).Scan(&native))
+					require.Equal(t, tc.want, native)
+
+					require.NoError(t, conn.QueryRowContext(ctx, rendered.SQL).Scan(&literal, &arg))
+					require.Equal(t, native, literal)
+					require.Equal(t, native, arg)
 				})
 			}
 		})

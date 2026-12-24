@@ -3,7 +3,10 @@ package mysql
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"strings"
+
+	"golang.org/x/mod/semver"
 
 	"github.com/neilotoole/sq/libsq/ast"
 	"github.com/neilotoole/sq/libsq/ast/render"
@@ -285,6 +288,64 @@ func renderFuncAvg(rc *render.Context, fn *ast.FuncNode) (string, error) {
 		return "(" + inner + " + 0e0)", nil
 	}
 	return "CAST(" + inner + " AS DOUBLE)", nil
+}
+
+// renderFuncJSONValue renders _json_value(). MySQL requires the path argument
+// of JSON_VALUE to be a string literal, but quoteString renders a string that
+// contains a backslash as an expression. JSON_EXTRACT accepts an expression as
+// its path, so for such a string, it does the lookup, and JSON_VALUE only
+// converts what was found (gh1915).
+//
+// JSON_VALUE returns NULL if the document isn't valid JSON, but JSON_EXTRACT
+// fails. So, JSON_VALUE also reads the document, and JSON_EXTRACT gets a JSON
+// value or NULL.
+//
+// If the path can match more than one value, JSON_EXTRACT returns an array of
+// the matches, even if there's only one. The path '$[*]' makes JSON_VALUE see
+// those matches, as it would with the original path.
+//
+// MariaDB's JSON_VALUE accepts an expression, and is left as it is. As in
+// supportsCastAsDouble, a version of 10.x or later is taken to be MariaDB's.
+func renderFuncJSONValue(rc *render.Context, fn *ast.FuncNode) (string, error) {
+	args := fn.Children()
+	if len(args) != 2 || rc.DBSemver == "" || semver.Compare(rc.DBSemver, "v10.0.0") >= 0 {
+		return render.RenderFuncDefault(rc, fn)
+	}
+
+	path, ok, err := render.StringArg(rc, args[1])
+	if err != nil {
+		return "", err
+	}
+	if !ok || !strings.ContainsRune(path, '\\') {
+		return render.RenderFuncDefault(rc, fn)
+	}
+
+	doc, err := render.RenderFuncArg(rc, args[0])
+	if err != nil {
+		return "", err
+	}
+
+	resultPath := "'$'"
+	if isMultiMatchJSONPath(path) {
+		resultPath = "'$[*]'"
+	}
+	return "json_value(json_extract(json_value(" + doc + ", '$' RETURNING JSON), " +
+		quoteString(path) + "), " + resultPath + ")", nil
+}
+
+var (
+	// jsonPathQuotedKey matches a double-quoted key in a MySQL JSON path.
+	jsonPathQuotedKey = regexp.MustCompile(`(?s)"(?:[^"\\]|\\.)*"`)
+
+	// jsonPathMultiMatch matches a wildcard, such as [*], .* or **, or an
+	// array range, such as [0 to 2], in a JSON path without quoted keys.
+	jsonPathMultiMatch = regexp.MustCompile(`\*|\[[^\]]*\sto\s`)
+)
+
+// isMultiMatchJSONPath reports whether the MySQL JSON path can match more than
+// one value.
+func isMultiMatchJSONPath(path string) bool {
+	return jsonPathMultiMatch.MatchString(jsonPathQuotedKey.ReplaceAllString(path, `""`))
 }
 
 func renderFuncContainsBinary(rc *render.Context, fn *ast.FuncNode) (string, error) {
